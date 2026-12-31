@@ -105,143 +105,27 @@ class Transform(BaseTransform):
         h = data["hit"]
         h.x = torch.cat((h.pos, h.x), dim=-1)
 
-        for edge_type in [("flash", "in", "evt"), ("ophit", "in", "pmt")]:
+        # construct pmt-pmt edges if not already present in the dataset
+        if "pmt" in data.node_types and ("pmt", "knn", "pmt") not in data.edge_types:
+            n_pmt = data["pmt"].pos.size(0)
+            if n_pmt > 1:
+                distances = torch.cdist(data["pmt"].pos, data["pmt"].pos, p=2)
+                distances.fill_diagonal_(float("inf"))
+                knn = min(3, n_pmt - 1)
+                _, neighbor_idx = torch.topk(distances, knn, largest=False, dim=1)
+                source = torch.arange(n_pmt, dtype=torch.long).repeat_interleave(knn)
+                target = neighbor_idx.flatten()
+                edge_pmt = torch.stack((source, target), dim=0)
+                edge_pmt = torch.cat((edge_pmt, edge_pmt.flip(0)), dim=1)
+            else:
+                edge_pmt = torch.empty((2, 0), dtype=torch.long)
+            data["pmt", "knn", "pmt"].edge_index = edge_pmt
+
+        # ensure optical edge tensors keep their shape through batching
+        for edge_type in [("flash", "in", "evt"), ("ophit", "in", "pmt"),
+                          ("pmt", "knn", "pmt"), ("sp", "knn", "pmt")]:
             if edge_type in data.edge_types:
                 if data[edge_type].edge_index.dim() == 1:
                     data[edge_type].edge_index = data[edge_type].edge_index.unsqueeze(1)
-
-        # build pmt-pmt and pmt-sp edges
-        if "pmt" in data.node_types:
-            pmt_pos = getattr(data["pmt"], "pos", None)
-            n_pmt = data["pmt"].num_nodes
-
-            # build pmt-pmt edges with KNN (k=5)
-            if self.use_pmt_pmt_edges and pmt_pos is not None and n_pmt > 1:
-                distances = torch.cdist(pmt_pos, pmt_pos, p=2)
-                distances.fill_diagonal_(float("inf"))
-                knn = min(5, n_pmt - 1)
-                _, neighbor_idx = torch.topk(distances, knn, largest=False, dim=1)
-                source = torch.arange(n_pmt, device=neighbor_idx.device, dtype=torch.long).repeat_interleave(knn)
-                target = neighbor_idx.reshape(-1)
-                pmt_edge = torch.stack((source, target), dim=0)
-                pmt_edge = torch.cat((pmt_edge, pmt_edge.flip(0)), dim=1)
-            else:
-                device = pmt_pos.device if pmt_pos is not None else None
-                pmt_edge = torch.empty((2, 0), dtype=torch.long, device=device)
-            data["pmt", "knn", "pmt"].edge_index = pmt_edge.long()
-
-            # build pmt-sp edges: per-PMT radius = nearest-SP distance * pmt_sp_radius_scale
-            sp_pos = data["sp"].pos if "sp" in data.node_types and hasattr(data["sp"], "pos") else None
-            if not self.use_legacy_sp_pmt_edges and pmt_pos is not None and sp_pos is not None and n_pmt > 0 and data["sp"].num_nodes > 0:
-                common_dim = min(pmt_pos.size(-1), sp_pos.size(-1))
-                pmt_metric = pmt_pos[:, -common_dim:]
-                sp_metric = sp_pos[:, -common_dim:]
-                distances = torch.cdist(pmt_metric, sp_metric, p=2)
-
-                min_dist = distances.min(dim=1).values  # each PMT's nearest-SP distance
-                radii = min_dist * self.pmt_sp_radius_scale  # [n_pmt], per-PMT threshold
-                data["pmt"].pmt_sp_radius = radii.detach()
-
-                edge_mask = distances <= radii.unsqueeze(1)
-                pmt_indices, sp_indices = edge_mask.nonzero(as_tuple=True)
-                pmt_sp_edges = torch.stack((pmt_indices, sp_indices), dim=0)
-                pmt_sp_distances = distances[pmt_indices, sp_indices]
-
-                sp_degree = torch.bincount(sp_indices.long(), minlength=data["sp"].num_nodes)
-            else:
-                device = pmt_pos.device if pmt_pos is not None else None
-                pmt_sp_edges = torch.empty((2, 0), dtype=torch.long, device=device)
-                pmt_sp_distances = torch.empty((0,), dtype=torch.float, device=device)
-                if "sp" in data.node_types:
-                    sp_degree = torch.zeros(data["sp"].num_nodes, dtype=torch.long, device=device)
-            data["pmt", "knn", "sp"].edge_index = pmt_sp_edges.long()
-            data["pmt", "knn", "sp"].edge_distance = pmt_sp_distances.float()
-            if "sp" in data.node_types:
-                data["sp"].pmt_degree = sp_degree.long()
-
-        # build ophit-ophit edges using radius = adjacent_pmt_distance * ophit_pmt_neighbor_radius_scale
-        if self.use_ophit_ophit_edges and "ophit" in data.node_types and ("ophit", "in", "pmt") in data.edge_types:
-            ophit_in_pmt = data["ophit", "in", "pmt"].edge_index
-            if ophit_in_pmt.dim() == 1:
-                ophit_in_pmt = ophit_in_pmt.unsqueeze(1)
-
-            if ophit_in_pmt.numel() == 0:
-                ophit_edges = torch.empty((2, 0), dtype=torch.long, device=ophit_in_pmt.device)
-            else:
-                ophit_idx = ophit_in_pmt[0].long()
-                pmt_idx = ophit_in_pmt[1].long()
-
-                n_pmt = data["pmt"].num_nodes if "pmt" in data.node_types else 0
-                pmt_pos = getattr(data["pmt"], "pos", None) if "pmt" in data.node_types else None
-                if n_pmt > 0 and pmt_pos is not None:
-                    pmt_pos_metric = pmt_pos.float()
-                    pmt_distances = torch.cdist(pmt_pos_metric, pmt_pos_metric, p=2)
-
-                    if self.ophit_pmt_neighbor_radius is None:
-                        if n_pmt > 1:
-                            pmt_distances_for_nn = pmt_distances.clone()
-                            pmt_distances_for_nn.fill_diagonal_(float("inf"))
-                            nearest = pmt_distances_for_nn.min(dim=1).values
-                            # per-PMT radius: each PMT's nearest-neighbor distance * scale
-                            radii = nearest * self.ophit_pmt_neighbor_radius_scale
-                        else:
-                            radii = torch.zeros(n_pmt, dtype=pmt_distances.dtype, device=pmt_distances.device)
-                        pmt_neighbors = pmt_distances <= radii.unsqueeze(1)
-                        data["pmt"].ophit_neighbor_radius = radii.detach()
-                    else:
-                        radius = torch.tensor(self.ophit_pmt_neighbor_radius,
-                                              dtype=pmt_distances.dtype,
-                                              device=pmt_distances.device)
-                        pmt_neighbors = pmt_distances <= radius
-                        data["pmt"].ophit_neighbor_radius = radius.detach().reshape(1)
-                    pmt_neighbors.fill_diagonal_(True)
-
-                    data["pmt"].ophit_neighbor_pmt_count = (
-                        pmt_neighbors.sum(dim=1) - 1).long()
-
-                    pmt_to_ophits = [torch.empty((0,), dtype=torch.long, device=ophit_idx.device)
-                                     for _ in range(n_pmt)]
-                    for pmt in pmt_idx.unique(sorted=True):
-                        members = ophit_idx[pmt_idx == pmt].unique(sorted=True)
-                        pmt_to_ophits[int(pmt.item())] = members
-
-                    edge_blocks = []
-                    for src_ophit, src_pmt in zip(ophit_idx, pmt_idx):
-                        neighbor_pmts = torch.nonzero(pmt_neighbors[src_pmt], as_tuple=False).squeeze(1)
-                        neighbor_ophits = [pmt_to_ophits[int(p.item())] for p in neighbor_pmts]
-                        neighbor_ophits = [hits for hits in neighbor_ophits if hits.numel() > 0]
-                        if not neighbor_ophits:
-                            continue
-                        dst = torch.cat(neighbor_ophits, dim=0)
-                        src = src_ophit.repeat(dst.numel())
-                        mask = src != dst
-                        if mask.any():
-                            edge_blocks.append(torch.stack((src[mask], dst[mask]), dim=0))
-
-                    if edge_blocks:
-                        ophit_edges = torch.cat(edge_blocks, dim=1)
-                    else:
-                        ophit_edges = torch.empty((2, 0), dtype=torch.long, device=ophit_in_pmt.device)
-                else:
-                    # when pmt geometry is missing, build edges within same pmt only
-                    edge_blocks = []
-                    for pmt in pmt_idx.unique(sorted=True):
-                        members = ophit_idx[pmt_idx == pmt].unique(sorted=True)
-                        count = members.numel()
-                        if count <= 1:
-                            continue
-                        src = members.repeat_interleave(count)
-                        dst = members.repeat(count)
-                        mask = src != dst
-                        edge_blocks.append(torch.stack((src[mask], dst[mask]), dim=0))
-
-                    if edge_blocks:
-                        ophit_edges = torch.cat(edge_blocks, dim=1)
-                    else:
-                        ophit_edges = torch.empty((2, 0), dtype=torch.long, device=ophit_in_pmt.device)
-
-            data["ophit", "knn", "ophit"].edge_index = ophit_edges.long()
-        elif "ophit" in data.node_types:
-            data["ophit", "knn", "ophit"].edge_index = torch.empty((2, 0), dtype=torch.long)
 
         return data

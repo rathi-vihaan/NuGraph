@@ -15,10 +15,10 @@ from pytorch_lightning.strategies import DDPStrategy
 import nugraph as ng
 
 torch.set_num_threads(4)
+torch.set_float32_matmul_precision('high')
 warnings.filterwarnings('ignore', '.*TypedStorage is deprecated.*')
 
 Data = ng.data.H5DataModule
-Model = ng.models.NuGraph3
 
 def resolve_run_dir(args) -> pathlib.Path:
     run_dir = os.environ.get("NUGRAPH_RUN_DIR")
@@ -31,7 +31,13 @@ def resolve_run_dir(args) -> pathlib.Path:
     return log_root
 
 def configure():
+    # select model class before adding model-specific args
+    ng2 = '--nugraph2' in __import__('sys').argv
+    Model = ng.models.NuGraph2 if ng2 else ng.models.NuGraph3
+
     parser = argparse.ArgumentParser()
+    parser.add_argument('--nugraph2', action='store_true', default=False,
+                        help='Train NuGraph2 instead of NuGraph3 (default)')
     parser.add_argument('--device', type=int, default=None,
                         help="Index of GPU device to train with")
     parser.add_argument('--logger', type=str, default="tensorboard",
@@ -49,11 +55,14 @@ def configure():
                         help="write wandb logs offline")
     parser.add_argument('--profiler', type=str, default=None,
                         help='Enable requested profiler')
+    parser.add_argument('--precision', type=str, default='32',
+                        choices=('32', 'bf16-mixed'),
+                        help='Precision for training (default: 32, or bf16-mixed for AMP)')
     parser = Data.add_data_args(parser)
     parser = Model.add_model_args(parser)
-    return parser.parse_args()
+    return parser.parse_args(), Model
 
-def train(args):
+def train(args, Model):
 
     torch.manual_seed(1)
     run_dir = resolve_run_dir(args)
@@ -63,10 +72,7 @@ def train(args):
     nudata = Data(args.data_path, batch_size=args.batch_size,
                   model=Model, shuffle=args.shuffle,
                   balance_frac=args.balance_frac, num_workers=args.num_workers,
-                  featext=args.featext,
-                  use_pmt_pmt_edges=args.use_pmt_pmt_edges,
-                  use_legacy_sp_pmt_edges=args.use_legacy_sp_pmt_edges,
-                  use_ophit_ophit_edges=args.use_ophit_ophit_edges)
+                  featext=args.featext)
 
     if args.resume:
         model = Model.load_from_checkpoint(args.resume)
@@ -120,6 +126,7 @@ def train(args):
         max_epochs=args.epochs,
         limit_train_batches=args.limit_train_batches,
         limit_val_batches=args.limit_val_batches,
+        limit_test_batches=args.limit_test_batches,
         logger=logger,
         profiler=args.profiler,
         callbacks=callbacks,
@@ -127,7 +134,8 @@ def train(args):
     )
 
     trainer.fit(model, datamodule=nudata, ckpt_path=args.resume)
+    trainer.test(model, datamodule=nudata)
 
 if __name__ == '__main__':
-    args = configure()
-    train(args)
+    args, Model = configure()
+    train(args, Model)

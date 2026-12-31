@@ -37,15 +37,11 @@ class DecoderBase(torch.nn.Module, ABC):
         self.loss_func = loss_func
         self.weight = weight
         self.temp = torch.nn.Parameter(torch.tensor(temperature))
-        self.cm = torch.nn.ModuleDict()
         self.cm_logger = ConfusionMatrixLogger(classes)
 
         self.recall = tm.Recall(**metric_args)
         self.precision = tm.Precision(**metric_args)
-        self.cm[f"{name}/recall_matrix"] = tm.ConfusionMatrix(
-            normalize='true', **metric_args)
-        self.cm[f"{name}/precision_matrix"] = tm.ConfusionMatrix(
-            normalize='pred', **metric_args)
+        self.cm = tm.ConfusionMatrix(**metric_args)
 
     def arrange(self, data: NuGraphData) -> tuple[T, T]:
         """
@@ -86,8 +82,7 @@ class DecoderBase(torch.nn.Module, ABC):
         if stage == 'train':
             metrics[f'temperature/{self.name}'] = self.temp
         if stage in ("val", "test"):
-            for cm in self.cm.values():
-                cm.update(x, y)
+            self.cm.update(x, y)
         return loss, metrics
 
     def on_epoch_end(self, logger: Logger | list[Logger], stage: str, epoch: int) -> None:
@@ -99,8 +94,7 @@ class DecoderBase(torch.nn.Module, ABC):
             stage: Name of current stage
             epoch: Epoch number
         """
-        for name, cm in self.cm.items():
-            self.cm_logger.log(f"{name}-{stage}", cm, logger, epoch)
+        self.cm_logger.log(self.name, stage, self.cm, logger, epoch)
 
 class SemanticDecoder(DecoderBase):
     """
@@ -139,11 +133,12 @@ class SemanticDecoder(DecoderBase):
             x: Planar feature tensor dictionary
             batch: Batch index tensor dictionary
         """
-        return {'x_semantic': {p: self.net[p](x[p]).squeeze(dim=-1) for p in self.planes}}
+        return {'x_semantic': {p: net(x[p]).squeeze(dim=-1) for p, net in self.net.items()}}
 
     def arrange(self, data: NuGraphData) -> tuple[T, T]:
         x = torch.cat([data[p].x_semantic for p in self.planes], dim=0)
         y = torch.cat([data[p].y_semantic for p in self.planes], dim=0)
+        y[y >= len(self.classes)] = -1
         return x, y
 
 class FilterDecoder(DecoderBase):
@@ -185,8 +180,8 @@ class FilterDecoder(DecoderBase):
             batch: Batch index tensor dictionary
         """
         ret = {}
-        for p in self.planes:
-            ret[p] = self.net[p](x[p].flatten(start_dim=1)).squeeze(dim=-1)
+        for p, net in self.net.items():
+            ret[p] = net(x[p].flatten(start_dim=1)).squeeze(dim=-1)
         return {"x_filter": ret}
 
     def arrange(self, data) -> tuple[T, T]:

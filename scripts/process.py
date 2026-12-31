@@ -14,7 +14,7 @@ def configure():
                       help="add true 3D hit position to graphs")
     args.add_argument("--optical", action="store_true",
                       help="add optical hierarchy")
-    return args.parse_args()  
+    return args.parse_args()
 
 def process(args):
 

@@ -10,11 +10,12 @@ import tqdm
 
 import torch
 from torch_geometric.loader import DataLoader
+from torch_geometric.transforms import Compose
 from pytorch_lightning import LightningDataModule
 from torch_geometric.transforms import Compose
 
 from ..data import NuGraphDataset, BalanceSampler
-from ..util import FeatureExtension
+from ..util import FeatureExtension, PositionFeatures
 
 DEFAULT_DATA = ("/net/projects2/fermi2526/data/nugraph3-dsi.optical.fix.renamed.gnn.h5")
 
@@ -24,17 +25,10 @@ class NuGraphDataModule(LightningDataModule):
                  data_path: str = "auto",
                  model: type[torch.nn.Module] = None,
                  batch_size: int = 64,
-                 num_workers: int = 5,
+                 num_workers: int = 8,
                  shuffle: str = 'random',
                  balance_frac: float = 0.1,
-                 featext: bool = False,
-                 use_pmt_pmt_edges: bool = True,
-                 use_pmt_sp_edges: bool = True,
-                 use_legacy_sp_pmt_edges: bool = False,
-                 use_ophit_ophit_edges: bool = True,
-                 ophit_pmt_neighbor_radius: float | None = None,
-                 ophit_pmt_neighbor_radius_scale: float = 1.2,
-                 pmt_sp_radius_scale: float = 1.2):
+                 featext: bool = False):
         super().__init__()
 
         # for this HDF5 dataloader, worker processes slow things down
@@ -52,13 +46,6 @@ class NuGraphDataModule(LightningDataModule):
         self.shuffle = shuffle
         self.balance_frac = balance_frac
         self.featext = featext
-        self.use_pmt_pmt_edges = use_pmt_pmt_edges
-        self.use_pmt_sp_edges = use_pmt_sp_edges
-        self.use_legacy_sp_pmt_edges = use_legacy_sp_pmt_edges
-        self.use_ophit_ophit_edges = use_ophit_ophit_edges
-        self.ophit_pmt_neighbor_radius = ophit_pmt_neighbor_radius
-        self.ophit_pmt_neighbor_radius_scale = ophit_pmt_neighbor_radius_scale
-        self.pmt_sp_radius_scale = pmt_sp_radius_scale
 
         with h5py.File(self.filename) as f:
 
@@ -106,43 +93,35 @@ class NuGraphDataModule(LightningDataModule):
                        "Call \"generate_samples\" to create it."))
                 sys.exit()
 
-
+        transform = []
         if model:
-            transform_kwargs = {"planes": self.planes}
-            transform_params = inspect.signature(model.transform).parameters
-            if "use_pmt_pmt_edges" in transform_params:
-                transform_kwargs["use_pmt_pmt_edges"] = self.use_pmt_pmt_edges
-            if "use_pmt_sp_edges" in transform_params:
-                transform_kwargs["use_pmt_sp_edges"] = self.use_pmt_sp_edges
-            if "use_legacy_sp_pmt_edges" in transform_params:
-                transform_kwargs["use_legacy_sp_pmt_edges"] = self.use_legacy_sp_pmt_edges
-            if "use_ophit_ophit_edges" in transform_params:
-                transform_kwargs["use_ophit_ophit_edges"] = self.use_ophit_ophit_edges
-            if "ophit_pmt_neighbor_radius" in transform_params:
-                transform_kwargs["ophit_pmt_neighbor_radius"] = self.ophit_pmt_neighbor_radius
-            if "ophit_pmt_neighbor_radius_scale" in transform_params:
-                transform_kwargs["ophit_pmt_neighbor_radius_scale"] = self.ophit_pmt_neighbor_radius_scale
-            if "pmt_sp_radius_scale" in transform_params:
-                transform_kwargs["pmt_sp_radius_scale"] = self.pmt_sp_radius_scale
-
-            if self.featext:
-                transform = Compose((model.transform(**transform_kwargs), FeatureExtension(self.planes)))
-            else:
-                transform = model.transform(**transform_kwargs)
-        else:
-            None
+            transform.append(model.transform(planes=self.planes))
+        if self.featext:
+            transform.append(FeatureExtension(planes=self.planes))
+        transform = Compose(transform) if transform else None
 
         self.train_dataset = NuGraphDataset(self.filename, train_samples, transform)
         self.val_dataset = NuGraphDataset(self.filename, val_samples, transform)
         self.test_dataset = NuGraphDataset(self.filename, test_samples, transform)
 
     @staticmethod
-    def generate_samples(data_path: str):
+    def generate_samples(data_path: str, seed: int = 0):
+        """
+        Draw train, validation and test splits and store them in the file
+
+        Files that already hold splits keep them until this is run again.
+
+        Args:
+            data_path: Graph file to split
+            seed: Random seed, so the same file always gives the same splits
+        """
         with h5py.File(data_path) as f:
             samples = list(f['dataset'].keys())
         split = int(0.05 * len(samples))
         splits = [ len(samples)-(2*split), split, split ]
-        train, val, test = torch.utils.data.random_split(samples, splits)
+        generator = torch.Generator().manual_seed(seed)
+        train, val, test = torch.utils.data.random_split(samples, splits,
+                                                         generator=generator)
 
         with h5py.File(data_path, "r+") as f:
             for name in [ 'train', 'validation', 'test' ]:
@@ -200,11 +179,11 @@ class NuGraphDataModule(LightningDataModule):
 
     def val_dataloader(self) -> DataLoader:
         return DataLoader(self.val_dataset, num_workers=self.num_workers,
-                          batch_size=self.batch_size)
+                          batch_size=self.batch_size, pin_memory=True)
 
     def test_dataloader(self) -> DataLoader:
         return DataLoader(self.test_dataset, num_workers=self.num_workers,
-                          batch_size=self.batch_size)
+                          batch_size=self.batch_size, pin_memory=True)
 
     @property
     def num_hit_features(self) -> int:
@@ -218,31 +197,18 @@ class NuGraphDataModule(LightningDataModule):
                           help='Location of input data file')
         data.add_argument('--batch-size', type=int, default=64,
                           help='Size of each batch of graphs')
-        data.add_argument('--num-workers', type=int, default=5,
+        data.add_argument('--num-workers', type=int, default=8,
                           help='Number of data loader worker processes')
         data.add_argument('--limit_train_batches', type=int, default=None,
                           help='Max number of training batches to be used')
         data.add_argument('--limit_val_batches', type=int, default=None,
                           help='Max number of validation batches to be used')
+        data.add_argument('--limit_test_batches', type=int, default=None,
+                          help='Max number of test batches to be used')
         data.add_argument('--shuffle', type=str, default='balance',
                           help='Dataset shuffling scheme to use')
         data.add_argument('--balance-frac', type=float, default=0.1,
                           help='Fraction of dataset to use for workload balancing')
         data.add_argument('--featext', action='store_true', default=False,
                           help='Enable extended features')
-        data.add_argument('--no-pmt-pmt-edges', action='store_false',
-                  dest='use_pmt_pmt_edges',
-                  help='Disable pmt-pmt edge construction in transform')
-        data.add_argument('--use-sp-pmt-edges', action='store_true',
-                  dest='use_legacy_sp_pmt_edges',
-                  help='Enable legacy SP->PMT edges (disables new radial PMT->SP architecture)')
-        data.add_argument('--no-ophit-ophit-edges', action='store_false',
-                  dest='use_ophit_ophit_edges',
-                  help='Disable ophit-ophit edge construction in transform')
-        data.add_argument('--ophit-pmt-neighbor-radius', type=float, default=None,
-              help='Absolute pmt-neighborhood radius for ophit-ophit edges')
-        data.add_argument('--ophit-pmt-neighbor-radius-scale', type=float, default=1.2,
-              help='Scale factor for pmt-neighborhood radius for ophit-ophit edges')
-        data.add_argument('--pmt-sp-radius-scale', type=float, default=1.2,
-              help='Scale factor for pmt-sp radius')
         return parser

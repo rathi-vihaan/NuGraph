@@ -4,7 +4,7 @@ from torch_scatter import scatter_max
 
 T = torch.Tensor
 
-class ObjCondensationLoss(torch.nn.Module):
+class ObjConLoss(torch.nn.Module):
     def __init__(self, s_b: float = 1.0, q_min: float = 0.5):
         super().__init__()
         self.s_b = s_b
@@ -18,31 +18,38 @@ class ObjCondensationLoss(torch.nn.Module):
             b += (self.s_b / n_bkg) * f[bkg_mask].sum()
         return b
 
-    def l_v(self, x: T, f: T, centers: T, e_h: T, e_p: T, n_true: int) -> T:
+    def l_v(self, x: T, f: T, centers: T, e_h: T, e_p: T, n_true: int,
+            batch: T = None) -> T:
         """Calculate potential loss term"""
         device = x.device
         n_hit = x.size(0)
-        q = f.atanh().square() + self.q_min
+        # clamp in float32: bf16 rounds values >= ~0.992 to exactly 1.0, making atanh(1)=inf
+        q = f.float().clamp(-0.99999, 0.99999).atanh().square() + self.q_min
         m_ik = torch.zeros(n_hit, n_true, dtype=torch.bool, device=device)
         m_ik[e_h, e_p] = True
-        dist = (x[:, None, :] - x[centers][None, :, :]).square().sum(dim=2)
-        v = torch.where(m_ik, dist, (1 - dist).clamp(0))
+        dist = torch.cdist(x, x[centers])
+        v = torch.where(m_ik, dist.square(), (1-dist).clamp(min=0))
+        # only repel hits from condensation points in the same graph
+        if batch is not None:
+            v = v * (batch[:, None] == batch[centers][None, :])
         v = ((v * q[centers]).sum(dim=1) * q).sum() / n_hit
         return v
 
     def l_p(self, f: T, bkg_mask: T, l_p: T) -> T:
         """Calculate particle loss term"""
+        dtype = f.dtype
+        device = f.device
         if l_p is None:
-            dtype = f.dtype
-            device = f.device
             p = torch.tensor(0., dtype=dtype, device=device)
         else:
-            xi = f[~bkg_mask].atanh().square()
-            p = (l_p[~bkg_mask] * xi[:, None]).sum() / (xi.sum())
+            # clamp in float32: same bf16 atanh saturation guard as in l_v
+            xi = f[~bkg_mask].float().clamp(-0.99999, 0.99999).atanh().square()
+            xi_sum = xi.sum()
+            p = (l_p[~bkg_mask] * xi[:, None]).sum() / xi_sum if xi_sum > 0 else torch.tensor(0., dtype=dtype, device=device)
         return p
 
     def forward(self, x: T, f: T, y_i: T, y_s: T, n_true: int, e_true: T,
-                l_p: T) -> T:
+                l_p: T, batch: T = None) -> T:
 
         device = x.device
         dtype = x.dtype
@@ -61,11 +68,11 @@ class ObjCondensationLoss(torch.nn.Module):
         f_centers, centers = scatter_max(f[e_h], e_p, out=f_centers)
         centers = e_h[centers]
 
-        bkg_mask = (y_i == -1) & (y_s >= 0)
+        bkg_mask = (y_i == -1)
 
         # calculate loss terms
         b = self.l_b(f, f_centers, bkg_mask, n_true)
-        v = self.l_v(x, f, centers, e_h, e_p, n_true)
+        v = self.l_v(x, f, centers, e_h, e_p, n_true, batch)
         p = self.l_p(f, bkg_mask, l_p)
 
         return torch.stack([b, v, p])
